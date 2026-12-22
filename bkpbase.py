@@ -17,12 +17,14 @@ This reads the rows that query would read, as a CSV, and walks back from the
 newest full until it finds one that a plain RESTORE DATABASE could use. It
 refuses snapshot rows, copy-only rows, damaged rows, rows on a virtual device,
 rows written to the NUL device, and rows whose file a later backup started again
-at position 1. Then it checks the age of the full it found.
+at position 1. Then it checks the age of the full it found. With --log-chain it
+also follows the log backups after that full and fails at the first LSN gap.
 
     python bkpbase.py --self-test
     python bkpbase.py --query > export.sql
     python bkpbase.py history.csv --database appdb
     python bkpbase.py history.csv --database appdb --max-age-hours 26 --strict
+    python bkpbase.py history.csv --database appdb --log-chain
     python bkpbase.py history.csv --out verdict.json --apply
 
 Exit codes: 0 every database passed, 1 a database failed, 2 a file could not
@@ -64,6 +66,9 @@ COLUMNS = ("backup_set_id", "server_name", "database_name", "type",
            "backup_finish_date", "position", "device_type",
            "physical_device_name")
 
+# Read by --log-chain only, so an export made before they existed still works.
+LSN_COLUMNS = ("first_lsn", "last_lsn")
+
 # LEFT JOIN so that a set with no media family row still arrives, with a blank
 # device type, and is refused. Bits are cast so that every client exports 0/1,
 # and the date uses style 121 so that no client applies its own locale.
@@ -78,6 +83,8 @@ SELECT bs.backup_set_id,
        bs.recovery_model,
        CONVERT(varchar(23), bs.backup_finish_date, 121) AS backup_finish_date,
        bs.position,
+       CONVERT(varchar(25), bs.first_lsn) AS first_lsn,
+       CONVERT(varchar(25), bs.last_lsn) AS last_lsn,
        bmf.device_type,
        bmf.physical_device_name
 FROM msdb.dbo.backupset AS bs
@@ -108,6 +115,8 @@ _WHEN = re.compile(r"^\s*([0-9]{4})-([0-9]{2})-([0-9]{2})[ T]([0-9]{2}):([0-9]{2
 # At most 18 digits: a longer string would make int() raise on Python 3.11+, and
 # no msdb id, position or device type comes near it.
 _INT = re.compile(r"^\s*-?[0-9]{1,18}\s*$")
+# An LSN is a numeric(25, 0).
+_LSN = re.compile(r"^\s*[0-9]{1,25}\s*$")
 _BITS = {"1": True, "true": True, "0": False, "false": False}
 
 
@@ -173,13 +182,15 @@ def _new_set(set_id, row):
         "recovery": row["recovery_model"].strip().upper(),
         "finish": finish,
         "position": position,
+        "lsn": tuple(int(row[c]) if _LSN.match(row.get(c) or "") else None
+                     for c in LSN_COLUMNS),
         "devices": [],
         "files": [],
         "problems": problems,
     }
 
 
-def read_export(text):
+def read_export(text, log_chain=False):
     """CSV text to a list of backup sets, ascending backup_set_id.
 
     The export joins backupset to backupmediafamily, so a striped or mirrored
@@ -193,7 +204,8 @@ def read_export(text):
         # reading fieldnames reads line 1, so it sits inside the try
         reader.fieldnames = [(h or "").strip().lower()
                              for h in (reader.fieldnames or [])]
-        missing = [c for c in COLUMNS if c not in reader.fieldnames]
+        wanted = COLUMNS + (LSN_COLUMNS if log_chain else ())
+        missing = [c for c in wanted if c not in reader.fieldnames]
         if missing:
             raise ColumnError("the export lacks column(s): %s. Run --query "
                               "for the export this tool reads."
@@ -300,7 +312,7 @@ def refusals(bs, lost, as_of, allow_copy_only=False):
 def _verdict(server, database):
     return {"server": server, "database": database, "status": "FAIL",
             "code": "NO-ROWS", "chosen": None, "age_hours": None,
-            "skipped": [], "warnings": []}
+            "skipped": [], "warnings": [], "log_chain": []}
 
 
 def judge(server, database, sets, lost, rewrote, as_of,
@@ -349,8 +361,48 @@ def judge(server, database, sets, lost, rewrote, as_of,
     return v
 
 
+def check_chain(v, sets, lost, as_of):
+    """Follow the log backups after the chosen full, and fail v at a gap.
+
+    A log backup can be restored when it starts at or before the LSN that the
+    restore has reached. One that is damaged, overwritten or on NUL is not
+    there, so it leaves a gap unless another log backup covers its range.
+    """
+    full = v["chosen"]
+    reached, last, unusable = full["lsn"][1], full, []
+    logs = [s for s in sets if s["type"] == "L"]
+    unread = [s["id"] for s in [full] + logs if None in s["lsn"]]
+    if unread:
+        v["status"], v["code"] = "FAIL", "BAD-LSN"
+        v["log_chain"].append("set %d has no readable first_lsn and last_lsn"
+                              % unread[0])
+        return
+    for bs in sorted(logs, key=lambda s: s["lsn"]):
+        if bs["lsn"][1] <= reached:
+            continue
+        why = refusals(bs, lost, as_of, allow_copy_only=True)
+        if why:
+            unusable.append((bs, why))
+            continue
+        if bs["lsn"][0] > reached:
+            v["status"], v["code"] = "FAIL", "LOG-GAP"
+            v["log_chain"].append(
+                "gap: set %d ends at LSN %d and the next usable log backup, "
+                "set %d, starts at %d" % (last["id"], reached, bs["id"],
+                                          bs["lsn"][0]))
+            break
+        reached, last = bs["lsn"][1], bs
+    if last is full and v["code"] == "OK":
+        v["status"], v["code"] = "FAIL", "NO-LOG"
+        v["log_chain"].append("no usable log backup follows the full")
+    v["log_chain"].append("a restore can reach set %d, finished %s"
+                          % (last["id"], _fmt(last["finish"])))
+    v["log_chain"].extend("log set %d cannot be used: %s"
+                          % (bs["id"], "; ".join(why)) for bs, why in unusable)
+
+
 def decide(sets, as_of, max_age_hours=DEFAULT_MAX_AGE_HOURS, databases=None,
-           server=None, allow_copy_only=False):
+           server=None, allow_copy_only=False, log_chain=False):
     """Verdicts for every (server, database) asked for, or every one present.
 
     The overwrite check runs over the whole export before any filter, because
@@ -367,6 +419,10 @@ def decide(sets, as_of, max_age_hours=DEFAULT_MAX_AGE_HOURS, databases=None,
                       [s for s in sets if (s["server"], s["database"]) == k],
                       lost, rewrote, as_of, max_age_hours, allow_copy_only)
                 for k in keys]
+    for v in verdicts if log_chain else []:
+        if v["code"] == "OK":
+            check_chain(v, [s for s in sets if (s["server"], s["database"])
+                            == (v["server"], v["database"])], lost, as_of)
     for name in databases or []:
         if not any(v["database"] == name for v in verdicts):
             verdicts.append(_verdict(server or "", name))
@@ -415,6 +471,7 @@ def describe(v, max_age_hours=DEFAULT_MAX_AGE_HOURS):
                            v["age_hours"])]
         lines.extend("      file: %s" % f for f in bs["files"])
         lines.extend("      warning: %s" % w for w in v["warnings"])
+        lines.extend("      log chain: %s" % c for c in v["log_chain"])
     if v["skipped"]:
         lines.append("      passed over %d newer full set(s):"
                      % len(v["skipped"]) if bs else
@@ -439,6 +496,7 @@ def to_record(v):
         "files": list(bs["files"]) if bs else [],
         "age_hours": None if v["age_hours"] is None else round(v["age_hours"], 2),
         "warnings": list(v["warnings"]),
+        "log_chain": list(v["log_chain"]),
         "refused": [{"backup_set_id": old["id"], "reasons": why}
                     for old, why in v["skipped"]],
     }
@@ -483,12 +541,12 @@ def _row(set_id, db="appdb", btype="D", copy="0", snap="0", dev="2", path=None,
             "device_type": dev, "physical_device_name": path}
 
 
-def _csv(rows, header=COLUMNS):
+def _csv(rows, header=COLUMNS, cells=COLUMNS):
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(header)
     for r in rows:
-        w.writerow([r.get(c, "") for c in COLUMNS])
+        w.writerow([r.get(c, "") for c in cells])
     return buf.getvalue()
 
 
@@ -552,6 +610,54 @@ def self_test():
     check(v["chosen"]["id"] == 10 and len(v["skipped"][0][1]) == 1,
           "a snapshot whose metadata file went TO DISK is still refused  "
           "<-- pinned defect")
+
+    # ---- the log chain
+    def lsn(row, first, last):
+        return dict(row, first_lsn=str(first), last_lsn=str(last))
+
+    def trn(set_id, first, last, **more):
+        return lsn(_row(set_id, btype="L", finish="2026-10-06 %02d:00:00"
+                        % (set_id - 8), **more), first, last)
+
+    def chain(*rows):
+        text = _csv(rows, *[COLUMNS + LSN_COLUMNS] * 2)
+        return decide(read_export(text, True), AS_OF, log_chain=True)[0]
+    big = 45000000012300001
+    base = lsn(good, big, big + 50)
+    whole = [base, trn(11, big - 9, big + 60), trn(12, big + 60, big + 70),
+             trn(13, big + 70, big + 90)]
+    v = chain(trn(9, big - 90, big - 20), *whole)
+    check(v["status"] == "PASS" and v["log_chain"] == [
+        "a restore can reach set 13, finished 2026-10-06 05:00:00"],
+          "a log chain with no gap passes, and an older log is not needed")
+    v = chain(whole[0], whole[1], whole[3])
+    check(v["code"] == "LOG-GAP" and v["status"] == "FAIL"
+          and v["log_chain"][0] == "gap: set 11 ends at LSN %d and the next "
+          "usable log backup, set 13, starts at %d" % (big + 60, big + 70)
+          and "reach set 11," in v["log_chain"][1],
+          "a missing log backup is a gap, although the full is fresh  "
+          "<-- pinned defect")
+    v = chain(whole[0], whole[1], trn(12, big + 60, big + 70, path="NUL"),
+              whole[3])
+    check(v["code"] == "LOG-GAP" and "NUL device" in v["log_chain"][2],
+          "a log backup to NUL is in msdb and still a gap  <-- pinned defect")
+    v = chain(whole[0], whole[1], trn(12, big + 60, big + 70, path="NUL"),
+              trn(14, big + 55, big + 90, copy="1"))
+    check(v["status"] == "PASS" and "reach set 14" in v["log_chain"][0],
+          "a copy-only log backup that covers the range closes the gap")
+    check(chain(base)["code"] == "NO-LOG"
+          and chain(base, trn(11, big + 51, big + 60))["code"] == "LOG-GAP",
+          "a full with no log backup after it, or with a gap right after it, "
+          "fails")
+    v = chain(base, lsn(whole[1], "4.5E+16", "x"))
+    check(v["code"] == "BAD-LSN" and "set 11" in v["log_chain"][0],
+          "an LSN that a spreadsheet rewrote is refused, not read as no gap")
+    check(chain(snap)["code"] == "NO-FULL",
+          "with no usable full there is no chain to follow")
+    check(_run([good])[0]["status"] == "PASS",
+          "without --log-chain an export with no LSN columns still passes")
+    raises(lambda: read_export(_csv([good]), True),
+           "and with it the missing columns are named")
 
     # ---- copy-only
     copy = _row(15, copy="1", finish="2026-10-06 10:00:00.000")
@@ -1102,6 +1208,9 @@ def _parse(argv):
     ap.add_argument("--allow-copy-only", dest="allow_copy_only",
                     action="store_true",
                     help="accept a copy-only full as the base, with a warning")
+    ap.add_argument("--log-chain", dest="log_chain", action="store_true",
+                    help="also fail when the log backups after the full leave "
+                         "an LSN gap, or when there are none")
     ap.add_argument("--strict", action="store_true",
                     help="fail on a warning as well")
     ap.add_argument("--query", action="store_true",
@@ -1156,7 +1265,7 @@ def main(argv=None):
         print("error: cannot read %s: %s" % (args.export, exc), file=sys.stderr)
         return EXIT_READ
     try:
-        sets = read_export(text)
+        sets = read_export(text, args.log_chain)
     except ColumnError as exc:
         return _usage(str(exc))
     except ExportError as exc:
@@ -1164,7 +1273,7 @@ def main(argv=None):
         return EXIT_READ
 
     verdicts = decide(sets, as_of, args.max_age_hours, args.database,
-                      args.server, args.allow_copy_only)
+                      args.server, args.allow_copy_only, args.log_chain)
     print("as of %s, maximum age %g h, %d backup set(s) read"
           % (_fmt(as_of), args.max_age_hours, len(sets)))
     for v in verdicts:

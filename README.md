@@ -82,19 +82,19 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  and a failed run exits 1 and names each failure
 PASS  _caught returns None when nothing is raised
 --------------------------------------------------------------------
-133 assertions, 0 failed
+142 assertions, 0 failed
 ```
 
-The full run prints all 133 assertions. Each `...` line marks a cut in this block.
+The full run prints all 142 assertions. Each `...` line marks a cut in this block.
 
 ## Requirements
 
 Python 3.9 or newer and nothing else. No `pyodbc`, no SQL Server client, no third-party package, no
 network. The tool reads a CSV that you export from `msdb` with any client you already have.
 
-The self-test prints 133 assertions on Windows (Python 3.13.2, 3.12.10 and 3.9.25). The workflow in
+The self-test prints 142 assertions on Windows (Python 3.13.17, 3.12.10 and 3.9.25) and in a Linux container (3.12.16). The workflow in
 `.github/workflows/ci.yml` runs it on Windows and on Ubuntu for every push. Branch coverage of `--self-test` is 100 percent,
-measured with `coverage` 7.16.1 on Windows Python 3.13.2. It was not measured on Ubuntu, where
+measured with `coverage` 7.16.1 on Windows Python 3.13.17. It was not measured on Ubuntu, where
 `coverage` is not installed.
 
 ```
@@ -120,6 +120,7 @@ git clone https://github.com/uhsear/bkpbase.git
    python bkpbase.py history.csv --database appdb
    python bkpbase.py history.csv --database appdb --database webdb --strict
    python bkpbase.py history.csv --server srv-a --max-age-hours 26
+   python bkpbase.py history.csv --database appdb --log-chain
    python bkpbase.py history.csv --out verdict.json --apply
    ```
 
@@ -167,6 +168,7 @@ file behind it is 32 hours old. The run exits 1. The same command printed the sa
 | `--max-age-hours` | `26` | The oldest that the restorable full may be. Must be above zero and finite. |
 | `--as-of` | now, on this machine | Judge ages at this time, `yyyy-mm-dd hh:mi:ss`, in the server's local time. |
 | `--allow-copy-only` | off | Accept a copy-only full as the base, with a warning. |
+| `--log-chain` | off | Also fail when the log backups after the full leave a gap, or when there are none. See [The log chain](#the-log-chain). |
 | `--strict` | off | Fail on a warning as well. |
 | `--query` | off | Print the T-SQL that produces the export, and exit. |
 | `--out` | off | Write a JSON verdict to this path. Needs `--apply`. |
@@ -180,8 +182,8 @@ such as `\u0141`. It does not stop the run.
 
 ## The export
 
-`--query` prints this. It was written against the Microsoft documentation for each column. It has
-not been run against a live SQL Server in this repository: see Limits.
+`--query` prints this. It was written against the Microsoft documentation for each column, and it was
+run once on SQL Server 2022: see Limits.
 
 ```sql
 SELECT bs.backup_set_id,
@@ -194,6 +196,8 @@ SELECT bs.backup_set_id,
        bs.recovery_model,
        CONVERT(varchar(23), bs.backup_finish_date, 121) AS backup_finish_date,
        bs.position,
+       CONVERT(varchar(25), bs.first_lsn) AS first_lsn,
+       CONVERT(varchar(25), bs.last_lsn) AS last_lsn,
        bmf.device_type,
        bmf.physical_device_name
 FROM msdb.dbo.backupset AS bs
@@ -207,6 +211,8 @@ ORDER BY bs.backup_set_id;
   `True` and `False`, and the self-test pins that.
 - The date uses style 121, `yyyy-mm-dd hh:mi:ss.mmm`, so no client applies its own locale. A date
   in any other shape refuses its row. The tool never guesses whether `10/6` is October or June.
+- The two LSNs are text, because a spreadsheet rounds a number that long. Only `--log-chain` reads
+  them, so an export made before they were added still works without that flag.
 - The join is a `LEFT JOIN`. A backup set with no media family row still arrives, with a blank
   device type, and the tool refuses it.
 - A striped or mirrored backup arrives as one row per media family. The tool groups the rows on
@@ -251,6 +257,29 @@ A base that passes can still carry a warning. A warning prints `WARN` and exits 
 - The full is copy-only, and `--allow-copy-only` accepted it.
 - The full itself started its file at position 1 over earlier sets. That is a fixed file name.
   Each run keeps one full, and the next `INIT` run to that name overwrites it.
+
+## The log chain
+
+A fresh full and a row for every log backup do not mean that you can restore to this morning. One
+log backup that is missing ends the restore there. With `--log-chain` the tool starts at the end of
+the full it chose and follows the log backups by `first_lsn` and `last_lsn`. The first one that
+starts after the LSN reached so far is a gap, and the database fails. The report says how far a
+restore can get.
+
+```
+FAIL  srv-a / appdb: full set 1 finished 2019-05-07 20:00:09, 1.0 h before the as-of time
+      file: D:\bak\f.bak
+      log chain: gap: set 3 ends at LSN 42000000041600001 and the next usable log backup, set 5, starts at 42000000044800001
+      log chain: a restore can reach set 3, finished 2019-05-07 20:10:09
+      log chain: log set 4 cannot be used: NUL device: the backup was thrown away, so no file exists
+```
+
+A log backup is refused for the same reasons as a full, except that a copy-only one counts. This was
+tried on SQL Server 2022 with a full and four log backups, the third to `NUL`. The tool named the
+gap above, and `RESTORE LOG` of the fourth failed with error 4305 at the same two LSNs.
+
+The tool does not look at differential backups. A differential taken after the gap can bridge it, and
+the tool still fails. It does not check how old the last log backup is, and it does not open a file.
 
 ## Why the obvious version is wrong
 
@@ -315,19 +344,17 @@ backup" and "sql server backup history snapshot copy-only" returned nothing the 
   looks restorable here. A row that records a regular full for a path that was never written passes
   too. Run `RESTORE VERIFYONLY`, or
   `Test-DbaLastBackup`, to check the file.
-- The export query was written from the documentation and was not run against a live SQL Server
-  for this repository. The column meanings come from [3] and [4]. The style 121 format comes from
+- The export query was run on one SQL Server 2022 instance with five backups, and on no other version. The column meanings come from [3] and [4]. The style 121 format comes from
   [9]. Check the first export by eye.
-- The `NUL` refusal was tested with synthetic rows only. A live `BACKUP ... TO DISK = 'NUL'` row was
-  not observed.
+- One live `BACKUP LOG ... TO DISK = 'NUL'` row was observed, on SQL Server 2022 for Linux. A full to
+  `NUL` was tested with synthetic rows only.
 - The T-SQL snapshot row shape in "Why the obvious version is wrong" follows from the documented
   syntax. A live `BACKUP ... WITH METADATA_ONLY` row was not observed.
 - Ages compare `backup_finish_date` against `--as-of`. The tool assumes that both use one time
   zone, the server's. The `time_zone` column [4] gives the difference from UTC "where the backup
   operation is taking place", and the tool does not read it. The default `--as-of` is this machine's
   clock. If the two are in different time zones, pass `--as-of` in the server's time.
-- It does not walk the log chain. It does not check that log or differential backups after the
-  base are complete, or that the LSNs line up. It judges the base only.
+- Without `--log-chain` it judges the base only. It never checks differential backups.
 - The default export window is 14 days. A database whose last native full is older shows as "no
   restorable full", not as "too old". Both fail. Without `--database`, the tool judges only
   databases that appear in the export, so a database with no rows in the window is not reported at
