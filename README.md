@@ -82,18 +82,18 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  and a failed run exits 1 and names each failure
 PASS  _caught returns None when nothing is raised
 --------------------------------------------------------------------
-128 assertions, 0 failed
+133 assertions, 0 failed
 ```
 
-The full run prints all 128 assertions. Each `...` line marks a cut in this block.
+The full run prints all 133 assertions. Each `...` line marks a cut in this block.
 
 ## Requirements
 
 Python 3.9 or newer and nothing else. No `pyodbc`, no SQL Server client, no third-party package, no
 network. The tool reads a CSV that you export from `msdb` with any client you already have.
 
-The self-test prints 128 assertions on Windows (Python 3.13.2, 3.12.10 and 3.9.25) and on Ubuntu
-(Python 3.12.3). The count is the same on all four. Branch coverage of `--self-test` is 100 percent,
+The self-test prints 133 assertions on Windows (Python 3.13.2, 3.12.10 and 3.9.25). The workflow in
+`.github/workflows/ci.yml` runs it on Windows and on Ubuntu for every push. Branch coverage of `--self-test` is 100 percent,
 measured with `coverage` 7.16.1 on Windows Python 3.13.2. It was not measured on Ubuntu, where
 `coverage` is not installed.
 
@@ -225,6 +225,7 @@ refuses a full for any of these reasons, and moves on to the next older one:
 | `is_copy_only = 1` | A copy-only full "can't serve as a differential base." [2] `--allow-copy-only` accepts it with a warning. |
 | `device_type` not 2 (disk) or 9 (Azure Storage, a URL) | 5 is tape, 7 is a virtual device, 105 is a permanent backup device. [3] Any other value, such as 102, is not in that list and is refused. A blank device type is refused too. |
 | No `physical_device_name` | No file is recorded, so there is nothing to restore from. |
+| A file name that is the `NUL` device, or `/dev/null` | The backup was thrown away. `msdb` still logs it as an ordinary disk backup (`device_type` 2). Windows reserves the name with any extension: "NUL.txt and NUL.tar.gz are both equivalent to NUL." [11] The tool refuses it in any folder and any case. |
 | `is_damaged = 1` | Damage was detected, and the backup "was requested to continue despite errors." [4] |
 | A later set started the same file at position 1 | `INIT` overwrites the backup sets on the device, when their expiry allows it. `NOINIT`, the default, appends. [5] A set at position 1 is the first in its file, so every earlier set there is gone. |
 | `backup_finish_date` after `--as-of` | A clock or an export problem. The tool does not trust the row. |
@@ -312,11 +313,13 @@ backup" and "sql server backup history snapshot copy-only" returned nothing the 
 
 - It reads history, not files. A `.bak` that was deleted, moved or damaged after the backup still
   looks restorable here. A row that records a regular full for a path that was never written passes
-  too, and so does a full written to the `NUL` device. Run `RESTORE VERIFYONLY`, or
+  too. Run `RESTORE VERIFYONLY`, or
   `Test-DbaLastBackup`, to check the file.
 - The export query was written from the documentation and was not run against a live SQL Server
   for this repository. The column meanings come from [3] and [4]. The style 121 format comes from
   [9]. Check the first export by eye.
+- The `NUL` refusal was tested with synthetic rows only. A live `BACKUP ... TO DISK = 'NUL'` row was
+  not observed.
 - The T-SQL snapshot row shape in "Why the obvious version is wrong" follows from the documented
   syntax. A live `BACKUP ... WITH METADATA_ONLY` row was not observed.
 - Ages compare `backup_finish_date` against `--as-of`. The tool assumes that both use one time
@@ -383,6 +386,8 @@ backup" and "sql server backup history snapshot copy-only" returned nothing the 
 10. Microsoft Learn, "RESTORE Arguments (Transact-SQL)", the backup-set `FILE` option. "The
     default backup set file number is 1."
     https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-arguments-transact-sql
+11. Microsoft Learn, "Naming Files, Paths, and Namespaces".
+    https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
 
 ## Contributing
 

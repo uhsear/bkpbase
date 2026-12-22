@@ -16,8 +16,8 @@ metadata file TO DISK.
 This reads the rows that query would read, as a CSV, and walks back from the
 newest full until it finds one that a plain RESTORE DATABASE could use. It
 refuses snapshot rows, copy-only rows, damaged rows, rows on a virtual device,
-and rows whose file a later backup started again at position 1. Then it checks
-the age of the full it found.
+rows written to the NUL device, and rows whose file a later backup started again
+at position 1. Then it checks the age of the full it found.
 
     python bkpbase.py --self-test
     python bkpbase.py --query > export.sql
@@ -254,6 +254,21 @@ def overwrites(sets):
     return lost, rewrote
 
 
+def is_null_device(name):
+    """True for a path that Windows or Linux throws away: NUL or /dev/null.
+
+    msdb logs BACKUP ... TO DISK = 'NUL' as an ordinary disk backup, device type
+    2 with a name, but no file exists. Windows reserves the name in any folder
+    and with any extension, so D:\\bak\\NUL and NUL.bak are the device too. In a
+    URL the same name is an ordinary blob.
+    """
+    if "://" in name:
+        return False
+    path = name.replace("\\", "/").lower()
+    stem = path.rsplit("/", 1)[-1].split(".")[0].split(":")[0].strip()
+    return stem == "nul" or path == "/dev/null"
+
+
 def refusals(bs, lost, as_of, allow_copy_only=False):
     """Every reason this full cannot be the restorable base. Empty means usable."""
     out = list(bs["problems"])
@@ -269,6 +284,8 @@ def refusals(bs, lost, as_of, allow_copy_only=False):
                           DEVICE_NAMES.get(dev, "unknown")))
     if not bs["files"]:
         out.append("no backup file name is recorded")
+    if any(is_null_device(f) for f in bs["files"]):
+        out.append("NUL device: the backup was thrown away, so no file exists")
     if bs["damaged"]:
         out.append("damaged: damage was detected and the backup was told to "
                    "continue despite errors")
@@ -565,6 +582,25 @@ def self_test():
                                  "URL backup file",
                                  "no backup file name is recorded"],
           "and both the blank device and the missing file are named")
+    nul = _row(17, path="NUL", finish="2026-10-06 19:00:00.000")
+    v = _run([good, nul])[0]
+    check(v["status"] == "PASS" and v["chosen"]["id"] == 10
+          and v["skipped"][0][1] == ["NUL device: the backup was thrown away, "
+                                     "so no file exists"],
+          "a newer full written to NUL is passed over, although msdb logs it "
+          "as a disk file  <-- pinned defect")
+    check(_run([nul])[0]["code"] == "NO-FULL",
+          "a database whose only full went to NUL has no restorable full")
+    check(all(is_null_device(n) for n in
+              ("nul", "NUL:", "NUL.bak", "D:\\bak\\Nul", "\\\\.\\NUL", "/dev/null")),
+          "NUL is found in any case, folder or extension, and so is /dev/null")
+    check(not any(is_null_device(n) for n in
+                  ("D:\\bak\\nullable.bak", "D:\\nul_old\\appdb.bak",
+                   "https://acct.example/c/nul.bak", "/bak/dev/null.bak")),
+          "a file, folder or blob whose name only resembles NUL is not refused")
+    v = _run([_row(16, dev="2", path="D:\\bak\\s1.bak"),
+              _row(16, dev="2", path="NUL")])[0]
+    check(v["code"] == "NO-FULL", "a striped set with one stripe on NUL is refused")
     v = _run([_row(16, dev="105")])[0]
     check("permanent backup device" in v["skipped"][0][1][0],
           "a permanent backup device (105) is refused and named")
